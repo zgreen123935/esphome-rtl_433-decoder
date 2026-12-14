@@ -1,0 +1,296 @@
+# LILYGO LoRa32 433 MHz (T3 LoRa32 V1.6.x / V2.1_1.6, SX1276/SX1278) reading a
+# Blue Line Innovations PowerCost Monitor meter sensor via the rtl_433 decoder.
+#
+# Radio path: SX127x in OOK continuous receive -> demodulated data on DIO2 (GPIO32)
+#             -> ESPHome remote_receiver -> rtl_433 decoder component.
+#
+# Copy secrets.example.yaml to secrets.yaml and fill in the church WiFi.
+# Flash over USB:  esphome run examples/lilygo-lora32-433-blueline.yaml
+
+substitutions:
+  name: church-powercost
+  friendly_name: Church PowerCost Monitor
+  # Meter constant Kh (Wh per disk revolution / LED pulse) printed on the meter
+  # face (1.0 and 7.2 are common). This is the only place Kh is set.
+  # kW = Kh * 3600 / gap_ms   (gap is in milliseconds)
+  # kWh = pulses * Kh / 1000
+  meter_kh: "7.2"
+  # "auto": learn the sensor ID (press the sensor reset button once, briefly),
+  # then remember it in flash. Or set the known ID as a decimal number, e.g. "45364".
+  blueline_sensor_id: "auto"
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  platformio_options:
+    build_flags:
+      # Compile in only the Blue Line decoder (smaller, faster, no false matches).
+      - '-DMY_RTL433_DEVICES="DECL(blueline) "'
+  on_boot:
+    # Runs after the rtl_433 component has registered its decoders.
+    - priority: -100.0
+      then:
+        - script.execute: blueline_register
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+  level: INFO
+
+api:
+
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "Church-PowerCost-Setup"
+
+captive_portal:
+
+external_components:
+  - source:
+      type: local
+      path: ../components
+    components: [ rtl_433 ]
+
+# Learned sensor ID, kept across reboots.
+globals:
+  - id: blueline_saved_id
+    type: int
+    restore_value: true
+    initial_value: "0"
+  - id: blueline_last_impulses
+    type: int
+    restore_value: true
+    initial_value: "-1"
+  - id: blueline_total_pulses
+    type: uint32_t
+    restore_value: true
+    initial_value: "0"
+
+script:
+  # The rtl_433 component registers every compiled decoder with no decoder
+  # argument. The Blue Line decoder only decodes power/energy messages once it
+  # knows the sensor ID (or is told "auto"), so re-register it here with the
+  # saved ID, the configured ID, or "auto".
+  - id: blueline_register
+    then:
+      - lambda: |-
+          rtl_433_Decoder *rd = id(rtl)->get_rtl_433_Decoder();
+          r_cfg_t *cfg = &rd->g_cfg;
+          if (cfg->demod == nullptr) {
+            ESP_LOGE("blueline", "rtl_433 not initialised yet");
+            return;
+          }
+          list_t *r_devs = &cfg->demod->r_devs;
+          list_free_elems(r_devs, &free);
+          static char arg[16];
+          std::string want = "${blueline_sensor_id}";
+          if (want == "auto" && id(blueline_saved_id) != 0) {
+            snprintf(arg, sizeof(arg), "%d", id(blueline_saved_id));
+          } else {
+            snprintf(arg, sizeof(arg), "%s", want.c_str());
+          }
+          bool found = false;
+          for (int i = 0; i < cfg->num_r_devices; i++) {
+            r_device *rdev = &cfg->devices[i];
+            if (strstr(rdev->name, "BlueLine") != nullptr) {
+              register_protocol(cfg, rdev, arg);
+              found = true;
+              ESP_LOGI("blueline", "Registered '%s' with argument '%s'", rdev->name, arg);
+            }
+          }
+          if (!found) {
+            ESP_LOGE("blueline", "Blue Line decoder is not compiled in");
+          }
+          ESP_LOGI("blueline", "Active rtl_433 decoders: %u", (unsigned) r_devs->len);
+
+# SPI bus to the on-board SX127x radio
+spi:
+  clk_pin: GPIO5
+  mosi_pin: GPIO27
+  miso_pin: GPIO19
+
+sx127x:
+  id: lora_radio
+  cs_pin: GPIO18
+  rst_pin: GPIO23
+  frequency: 433.92MHz
+  modulation: OOK
+  packet_mode: false   # continuous mode: demodulated OOK data comes out on DIO2
+  bitsync: false
+  bandwidth: 50_0kHz
+  rx_floor: -90        # raise toward -80 if logs show constant noise, lower if nothing is heard
+  rx_start: true
+
+# DIO2 of the SX127x is wired to GPIO32 on the LoRa32 V1.6.x / V2.1 boards
+remote_receiver:
+  id: rf_receiver
+  pin:
+    number: GPIO32
+    mode:
+      input: true
+  tolerance: 60%
+  filter: 100us        # Blue Line pulses are 500 us
+  idle: 4ms            # Blue Line gap_limit 2 ms, reset_limit 8 ms, ~100 ms between bursts
+  buffer_size: 2kb
+
+rtl_433:
+  id: rtl
+  receiver_id: rf_receiver
+  on_json_message:
+    then:
+      - lambda: |-
+          std::string msg = json::build_json([x](JsonObject root) { root.set(x); });
+          ESP_LOGI("blueline", "Decoded: %s", msg.c_str());
+          id(blueline_last_json).publish_state(msg);
+
+          if (!x["model"].is<const char*>() || strcmp(x["model"].as<const char*>(), "Blueline-PowerCost") != 0) {
+            return;
+          }
+          if (x["id"].is<int>()) {
+            int sid = x["id"].as<int>();
+            id(blueline_id).publish_state(sid);
+            // Remember the ID. Power/energy/temperature messages carry the ID the
+            // decoder has locked onto; the ID announcement (sent on a brief reset
+            // press) carries the sensor's ID directly.
+            if (sid != 0 && sid != id(blueline_saved_id) && std::string("${blueline_sensor_id}") == "auto") {
+              id(blueline_saved_id) = sid;
+              ESP_LOGI("blueline", "Saved sensor ID %d", sid);
+            }
+          }
+          const float kh = ${meter_kh};
+          if (x["gap"].is<int>()) {
+            int gap = x["gap"].as<int>();
+            id(blueline_gap).publish_state(gap);
+            if (gap > 0) {
+              float kw = (3600.0f / gap) * kh;
+              id(blueline_power_kw).publish_state(kw);
+              id(blueline_power_w).publish_state(kw * 1000.0f);
+            }
+          }
+          if (x["impulses"].is<int>()) {
+            // "impulses" is the sensor's running 16-bit pulse accumulator (rolls over
+            // after 65535). Add the difference since the last energy message, handling
+            // rollover, to a total kept in flash. The first message only sets the baseline.
+            int cur = x["impulses"].as<int>() & 0xFFFF;
+            id(blueline_impulses).publish_state(cur);
+            if (id(blueline_last_impulses) >= 0) {
+              int delta = (cur - id(blueline_last_impulses)) & 0xFFFF;
+              // Ignore an implausible jump (for example after the sensor lost power).
+              if (delta < 0x8000) {
+                id(blueline_total_pulses) += (uint32_t) delta;
+              }
+            }
+            id(blueline_last_impulses) = cur;
+            // Cumulative energy: kWh = pulses * Kh / 1000
+            id(blueline_energy_kwh).publish_state(id(blueline_total_pulses) * kh / 1000.0f);
+          }
+          if (x["temperature_C"].is<float>()) {
+            id(blueline_temp).publish_state(x["temperature_C"].as<float>());
+          }
+          if (x["battery_ok"].is<int>()) {
+            id(blueline_battery_ok).publish_state(x["battery_ok"].as<int>() != 0);
+          }
+
+text_sensor:
+  - platform: template
+    id: blueline_last_json
+    name: "Last decoded message"
+
+sensor:
+  - platform: template
+    id: blueline_power_kw
+    name: "Power"
+    unit_of_measurement: kW
+    accuracy_decimals: 3
+    state_class: measurement
+    device_class: power
+  - platform: template
+    id: blueline_power_w
+    name: "Power (W)"
+    unit_of_measurement: W
+    accuracy_decimals: 0
+    state_class: measurement
+    device_class: power
+  - platform: template
+    id: blueline_id
+    name: "Sensor ID"
+    accuracy_decimals: 0
+  - platform: template
+    id: blueline_gap
+    name: "Pulse gap"
+    unit_of_measurement: ms
+    accuracy_decimals: 0
+  - platform: template
+    id: blueline_impulses
+    name: "Impulse counter"
+    accuracy_decimals: 0
+  - platform: template
+    id: blueline_energy_kwh
+    name: "Energy since start"
+    unit_of_measurement: kWh
+    accuracy_decimals: 3
+    state_class: total_increasing
+    device_class: energy
+  - platform: template
+    id: blueline_temp
+    name: "Sensor temperature"
+    unit_of_measurement: "°C"
+    accuracy_decimals: 1
+    device_class: temperature
+  - platform: wifi_signal
+    name: "WiFi signal"
+    update_interval: 60s
+    entity_category: diagnostic
+
+binary_sensor:
+  - platform: template
+    id: blueline_battery_ok
+    name: "Sensor battery OK"
+
+button:
+  # Forget the learned sensor ID and go back to auto learning (then press the
+  # sensor reset button once, briefly).
+  - platform: template
+    name: "Relearn sensor ID"
+    on_press:
+      - lambda: id(blueline_saved_id) = 0;
+      - script.execute: blueline_register
+
+# On-board 0.96 inch SSD1306 OLED
+i2c:
+  sda: GPIO21
+  scl: GPIO22
+
+font:
+  - file: "gfonts://Roboto"
+    id: font_small
+    size: 12
+  - file: "gfonts://Roboto"
+    id: font_big
+    size: 24
+
+display:
+  - platform: ssd1306_i2c
+    model: SSD1306 128x64
+    address: 0x3C
+    update_interval: 2s
+    lambda: |-
+      it.printf(0, 0, id(font_small), "Church power");
+      if (isnan(id(blueline_power_kw).state)) {
+        it.printf(0, 20, id(font_big), "-- kW");
+      } else {
+        it.printf(0, 20, id(font_big), "%.2f kW", id(blueline_power_kw).state);
+      }
+      if (isnan(id(blueline_id).state)) {
+        it.printf(0, 52, id(font_small), "ID: learning");
+      } else {
+        it.printf(0, 52, id(font_small), "ID: %.0f", id(blueline_id).state);
+      }

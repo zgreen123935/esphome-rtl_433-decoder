@@ -33,3 +33,52 @@ The example configurations points to a configuration with a ESP32 dev board conn
 ## See Also...
 Underlying library details: https://github.com/juanboro/rtl_433_Decoder_ESP
 
+
+## LILYGO LoRa32 433 MHz + Blue Line PowerCost Monitor
+
+Example: [examples/lilygo-lora32-433-blueline.yaml](examples/lilygo-lora32-433-blueline.yaml)
+
+Target board: LILYGO T3 LoRa32 V1.6.x / V2.1_1.6, **433 MHz** version (SX1278/SX1276).
+The on-board radio is used in OOK continuous receive mode; demodulated data comes out on
+DIO2 (GPIO32), which `remote_receiver` reads and hands to the rtl_433 decoder.
+
+| Function | GPIO |
+| --- | --- |
+| LoRa SPI SCK / MISO / MOSI | 5 / 19 / 27 |
+| LoRa CS / RESET | 18 / 23 |
+| LoRa DIO0 / DIO1 / DIO2 | 26 / 33 / 32 |
+| OLED SDA / SCL | 21 / 22 |
+
+### Build and flash
+
+```bash
+cd examples
+cp secrets.example.yaml secrets.yaml   # fill in the church WiFi
+pip install esphome
+esphome run lilygo-lora32-433-blueline.yaml
+```
+
+Set `meter_kh` under `substitutions:` to the Kh printed on the meter face (for example 7.2 or 1.0).
+
+### Blue Line decoder notes
+
+- The Blue Line decoder (`blueline`, "BlueLine Innovations Power Cost Monitor", protocol 176 in
+  upstream rtl_433) is in the vendored rtl_433 sources of `rtl_433_Decoder_ESP`, but the library's
+  default device list leaves it out. The example compiles only this decoder with
+  `-DMY_RTL433_DEVICES="DECL(blueline) "`.
+- The decoder needs the sensor ID before it can decode power and energy messages. The component
+  registers decoders with no argument, so the example re-registers the Blue Line decoder at boot
+  with `auto` (or with the saved/configured ID).
+- **Sensor ID:** leave `blueline_sensor_id: "auto"`. After flashing, briefly press the reset button on
+  the meter sensor once. It announces its ID, and the ESP32 stores it in flash. If no ID announcement
+  arrives, auto mode works the ID out from normal messages within a few minutes.
+- **Never hold the sensor reset button after the ID is learned.** A brief press only re-announces the
+  same ID, but holding it for more than about 10 seconds gives the sensor a new ID, and the saved ID
+  stops matching. If that happens, press "Relearn sensor ID" in Home Assistant or the web UI.
+- **Kh:** the decoder does not apply Kh. It reports `gap` (milliseconds between meter pulses) and
+  `impulses` (running 16-bit pulse count). The example computes
+  kW = Kh * 3600 / gap and cumulative kWh = pulses * Kh / 1000.
+- **Batteries:** put fresh batteries in the meter sensor. The decoder reports `battery_ok` from the
+  temperature/status message, exposed as "Sensor battery OK".
+- Low loads: `gap` tops out at 65533 ms, so with Kh 7.2 the lowest power it can show is about 0.4 kW.
+  Use the energy counter for lower loads.
